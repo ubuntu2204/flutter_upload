@@ -91,8 +91,11 @@ Future<void> _killAllServerProcesses(
 Future<Process?> startLocalServer(
   TaskConfig cfg,
   Process? existing,
-  void Function(String) addLog,
-) async {
+  void Function(String) addLog, {
+  void Function(String)? serverLog,
+}) async {
+  // 后端进程的 stdout/stderr 可走独立通道，避免持续刷屏混进操作日志。
+  final logServer = serverLog ?? addLog;
   addLog('--- 启动本地后端（自动重启到最新代码） ---\n');
 
   if (cfg.backendPath.isEmpty) {
@@ -119,8 +122,7 @@ Future<Process?> startLocalServer(
       ['pub', 'get'],
       workingDirectory: cfg.backendPath,
     );
-    final out =
-        '${pub.stdout}${pub.stderr}'.toString().trim();
+    final out = '${pub.stdout}${pub.stderr}'.toString().trim();
     if (pub.exitCode == 0) {
       addLog('dart pub get 完成${out.isEmpty ? '' : '\n$out'}\n');
     } else {
@@ -144,11 +146,11 @@ Future<Process?> startLocalServer(
     process.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) => addLog('[server] $line\n'));
+        .listen((line) => logServer('[server] $line\n'));
     process.stderr
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) => addLog('[server][stderr] $line\n'));
+        .listen((line) => logServer('[server][stderr] $line\n'));
     unawaited(process.exitCode.then((code) {
       addLog('后端进程已退出 (退出码: $code)\n');
     }));

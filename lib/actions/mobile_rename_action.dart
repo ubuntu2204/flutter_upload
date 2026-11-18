@@ -11,7 +11,7 @@ import 'task_config.dart';
 /// 注：前端代码不写死版本号，运行时统一从 build_config.yaml 读取。
 Future<void> runMobileRename(
     TaskConfig cfg, void Function(String) addLog) async {
-  addLog('--- 开始打包重命名流程 ---');
+  addLog('--- 开始打包安卓端部署服务器 ---');
 
   // ── 生成版本号（格式同 build_android.sh）──────────────────────────────────
   final now = DateTime.now();
@@ -124,5 +124,5 @@ Future<void> runMobileRename(
     }
   }
 
-  addLog('打包重命名部署服务器完成！\n');
+  addLog('打包安卓端部署服务器完成！\n');
 }

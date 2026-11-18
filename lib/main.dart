@@ -51,10 +51,27 @@ class UploadHomePage extends StatefulWidget {
   State<UploadHomePage> createState() => _UploadHomePageState();
 }
 
+/// 日志按用途分通道，避免本地后端的持续输出混进各操作日志。
+enum _LogChannel {
+  system('系统'),
+  frontend('上传前端'),
+  backend('上传后端'),
+  mobile('部署移动'),
+  android('打包安卓端'),
+  serverCtl('后端控制'),
+  server('后端输出');
+
+  const _LogChannel(this.label);
+  final String label;
+}
+
 class _UploadHomePageState extends State<UploadHomePage> {
   bool _isConnected = false;
   bool _isProcessing = false;
-  String _log = "等待操作...";
+  final Map<_LogChannel, String> _logs = {
+    for (final channel in _LogChannel.values) channel: '',
+  };
+  _LogChannel _currentChannel = _LogChannel.system;
   Timer? _timer;
   Process? _serverProcess; // 本地后端进程（启动后端/停止后端）
   bool _isServerRunning = false; // 后端服务是否正在运行
@@ -157,12 +174,21 @@ class _UploadHomePageState extends State<UploadHomePage> {
     }
   }
 
-  void _addLog(String message) {
-    if (mounted) {
-      setState(() {
-        _log = "${DateTime.now().toString().split('.').first}: $message\n$_log";
-      });
-    }
+  void _addLog(String message, {_LogChannel channel = _LogChannel.system}) {
+    if (!mounted) return;
+    final stamp = DateTime.now().toString().split('.').first;
+    setState(() {
+      _logs[channel] = '$stamp: $message\n${_logs[channel] ?? ''}';
+    });
+  }
+
+  void _clearAllLogs() {
+    setState(() {
+      for (final channel in _LogChannel.values) {
+        _logs[channel] = '';
+      }
+      _logs[_LogChannel.system] = '日志已清空';
+    });
   }
 
   TaskConfig _buildConfig() => TaskConfig(
@@ -278,32 +304,64 @@ class _UploadHomePageState extends State<UploadHomePage> {
   // ── 按钮 handler ──
 
   Future<void> _handleFrontend() async {
-    setState(() => _isProcessing = true);
-    await runFrontend(_buildConfig(), _addLog);
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.frontend;
+    });
+    await runFrontend(
+      _buildConfig(),
+      (message) => _addLog(message, channel: _LogChannel.frontend),
+    );
     setState(() => _isProcessing = false);
   }
 
   Future<void> _handleBackend() async {
-    setState(() => _isProcessing = true);
-    await runBackend(_buildConfig(), _addLog);
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.backend;
+    });
+    await runBackend(
+      _buildConfig(),
+      (message) => _addLog(message, channel: _LogChannel.backend),
+    );
     setState(() => _isProcessing = false);
   }
 
   Future<void> _handleMobile() async {
-    setState(() => _isProcessing = true);
-    await runMobile(_buildConfig(), _addLog);
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.mobile;
+    });
+    await runMobile(
+      _buildConfig(),
+      (message) => _addLog(message, channel: _LogChannel.mobile),
+    );
     setState(() => _isProcessing = false);
   }
 
-  Future<void> _handleMobileRename() async {
-    setState(() => _isProcessing = true);
-    await runMobileRename(_buildConfig(), _addLog);
+  Future<void> _handleAndroidPackage() async {
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.android;
+    });
+    await runMobileRename(
+      _buildConfig(),
+      (message) => _addLog(message, channel: _LogChannel.android),
+    );
     setState(() => _isProcessing = false);
   }
 
   Future<void> _handleStartServer() async {
-    setState(() => _isProcessing = true);
-    final p = await startLocalServer(_buildConfig(), _serverProcess, _addLog);
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.serverCtl;
+    });
+    final p = await startLocalServer(
+      _buildConfig(),
+      _serverProcess,
+      (message) => _addLog(message, channel: _LogChannel.serverCtl),
+      serverLog: (line) => _addLog(line, channel: _LogChannel.server),
+    );
     if (mounted) {
       setState(() {
         _serverProcess = p;
@@ -314,8 +372,14 @@ class _UploadHomePageState extends State<UploadHomePage> {
   }
 
   Future<void> _handleStopServer() async {
-    setState(() => _isProcessing = true);
-    final p = await stopLocalServer(_serverProcess, _addLog);
+    setState(() {
+      _isProcessing = true;
+      _currentChannel = _LogChannel.serverCtl;
+    });
+    final p = await stopLocalServer(
+      _serverProcess,
+      (message) => _addLog(message, channel: _LogChannel.serverCtl),
+    );
     if (mounted) {
       setState(() {
         _serverProcess = p;
@@ -381,9 +445,9 @@ class _UploadHomePageState extends State<UploadHomePage> {
             tooltip: "设置",
           ),
           IconButton(
-            onPressed: () => setState(() => _log = "日志已清空"),
+            onPressed: _clearAllLogs,
             icon: const Icon(Icons.delete_sweep),
-            tooltip: "清空日志",
+            tooltip: "清空全部日志",
           ),
           Row(
             children: [
@@ -461,10 +525,10 @@ class _UploadHomePageState extends State<UploadHomePage> {
                 Expanded(
                   child: ElevatedButton.icon(
                     onPressed: (_isConnected && !_isProcessing)
-                        ? _handleMobileRename
+                        ? _handleAndroidPackage
                         : null,
-                    icon: const Icon(Icons.drive_file_rename_outline),
-                    label: const Text("打包重命名部署服务器"),
+                    icon: const Icon(Icons.android),
+                    label: const Text("打包安卓端部署服务器"),
                     style: ElevatedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(vertical: 20),
                         backgroundColor: Colors.orange.shade700,
@@ -524,22 +588,53 @@ class _UploadHomePageState extends State<UploadHomePage> {
             const SizedBox(height: 20),
             Row(
               children: [
-                const Expanded(
-                  child: Text(
-                    "运行日志:",
-                    style: TextStyle(fontWeight: FontWeight.bold),
+                const Text(
+                  "运行日志:",
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final channel in _LogChannel.values)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ChoiceChip(
+                              label: Text(channel.label),
+                              selected: _currentChannel == channel,
+                              onSelected: (_) => setState(
+                                () => _currentChannel = channel,
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
                 IconButton(
                   onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: _log));
+                    await Clipboard.setData(
+                      ClipboardData(text: _logs[_currentChannel] ?? ''),
+                    );
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('日志已复制到剪贴板')),
+                      SnackBar(
+                        content: Text('已复制「${_currentChannel.label}」日志'),
+                      ),
                     );
                   },
                   icon: const Icon(Icons.copy),
-                  tooltip: "复制全部",
+                  tooltip: "复制当前通道日志",
+                ),
+                IconButton(
+                  onPressed: () => setState(() => _logs[_currentChannel] = ''),
+                  icon: const Icon(Icons.delete_outline),
+                  tooltip: "清空当前通道日志",
                 ),
               ],
             ),
@@ -555,7 +650,9 @@ class _UploadHomePageState extends State<UploadHomePage> {
                 child: SelectionArea(
                   child: SingleChildScrollView(
                     child: SelectableText(
-                      _log,
+                      _logs[_currentChannel]!.isEmpty
+                          ? '（暂无日志）'
+                          : _logs[_currentChannel]!,
                       style: const TextStyle(
                         color: Colors.greenAccent,
                         fontFamily: 'monospace',
