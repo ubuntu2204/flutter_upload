@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'cmd_utils.dart';
 import 'ftp_utils.dart';
+import 'remote_manifest.dart';
 import 'task_config.dart';
 
 /// 远程后端进程的标准输出/错误落盘位置（健康检查失败时用于定位启动问题）。
@@ -160,6 +161,16 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
     await _backupRemoteBinary(cfg, sshUser, addLog);
   }
 
+  // 远端哈希清单覆盖后端目录（server、config.json、data/...）。
+  // 配置里的 backendDir 是 FTP 根相对路径，SSH 需用启动命令里的绝对路径。
+  final binDir = parseBackendBinDir(startCmd);
+  final hashDir = resolveRemoteDirForSsh(
+        binDir ?? cfg.ftpBackendDir,
+        rootHint: sshRootHintFromBinDir(binDir),
+      ) ??
+      cfg.ftpBackendDir;
+  final remoteHashes = await fetchRemoteHashes(cfg, hashDir, addLog);
+
   // ── 2. 上传二进制与配置 ────────────────────────────────────────────────
   final ftp = await connectFtp(cfg, addLog);
   if (ftp == null) return;
@@ -171,6 +182,7 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
       cfg.ftpBackendDir,
       'server',
       addLog,
+      remoteHashes: remoteHashes,
     );
     if (!ok) {
       addLog('二进制上传失败，服务当前处于停止状态，请检查后重新部署！\n');
@@ -187,6 +199,7 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
         cfg.ftpBackendDir,
         'config.json',
         addLog,
+        remoteHashes: remoteHashes,
       );
     } else {
       addLog('未找到 config.json，跳过配置文件上传\n');
@@ -201,6 +214,8 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
         dataDir,
         '${cfg.ftpBackendDir}/data',
         addLog,
+        remoteHashes: remoteHashes,
+        remoteHashPrefix: 'data',
       );
       if (!dataOk) {
         addLog('楼层矢量地图数据上传失败，已中止部署（服务当前仍停止）。\n');

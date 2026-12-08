@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'backend_action.dart' show parseBackendBinDir;
 import 'cmd_utils.dart';
 import 'ftp_utils.dart';
+import 'remote_manifest.dart';
 import 'task_config.dart';
 import 'update_build_date_action.dart';
 
@@ -12,11 +14,18 @@ Future<void> runFrontend(TaskConfig cfg, void Function(String) addLog) async {
   final built = await runCmd(
       'flutter', ['build', 'web'], cfg.frontendPath, 'Flutter Web 构建', addLog);
   if (!built) return;
+  final rootHint =
+      sshRootHintFromBinDir(parseBackendBinDir(cfg.serverStartCmd));
+  final hashDir =
+      resolveRemoteDirForSsh(cfg.ftpFrontendDir, rootHint: rootHint) ??
+          cfg.ftpFrontendDir;
+  final remoteHashes = await fetchRemoteHashes(cfg, hashDir, addLog);
   final ok = await ftpUploadDirectoryParallel(
     cfg,
     Directory('${cfg.frontendPath}/build/web'),
     cfg.ftpFrontendDir,
     addLog,
+    remoteHashes: remoteHashes,
   );
   if (ok) addLog('前端部署完成！\n');
 }
