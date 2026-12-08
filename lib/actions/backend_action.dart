@@ -20,6 +20,52 @@ String? parseBackendBinDir(String serverStartCmd) {
   return dir;
 }
 
+/// 生产后端 systemd 单元名。存在该 unit 时禁止再用 nohup 自管进程，
+/// 否则两套管理机制会争抢端口（2026-12-08 生产 18080 被 nohup 孤儿进程
+/// 占用、systemd 无限重启 218 次的事故根因）。
+const String systemdUnit = 'dart-backend.service';
+
+/// 探测远程是否存在 systemd 单元；退出码 0 表示存在。
+String buildSystemdDetectScript() =>
+    'systemctl show -p LoadState --value $systemdUnit 2>/dev/null | grep -q "^loaded\$"';
+
+/// systemd 模式下的「停止」脚本。
+///
+/// 不调用 systemctl stop（flutter 用户无免密权限），也不要求端口持续释放：
+/// unit 配置了 Restart=always，杀掉当前进程后 systemd 会在 RestartSec 后
+/// 自动拉起新二进制。只负责清掉当前进程，避免 nohup 再起第二个实例。
+String buildSystemdStopScript() => <String>[
+      "pat='(^\\./server\$)|(^/[^ ]*/server\$)'",
+      r"pkill -f 'setsid nohup ./[s]erver' 2>/dev/null || true",
+      r'pkill -f "$pat" 2>/dev/null || true',
+      'sleep 2',
+      r'pkill -9 -f "$pat" 2>/dev/null || true',
+      r'echo "已终止当前后端进程，等待 systemd 自动拉起新二进制"',
+      'exit 0',
+    ].join('; ');
+
+/// systemd 模式下的「启动 + 健康检查」脚本。
+///
+/// 不执行 serverStartCmd；只等待 systemd 自己把新二进制拉起来。健康检查
+/// 同时要求：unit active、端口监听、进程命令行是绝对路径（systemd 的
+/// ExecStart），避免把残留的 nohup `./server` 误判成部署成功。
+String buildSystemdStartScript(int port) => <String>[
+      "pat='^/[^ ]*/server\$'",
+      'for i in \$(seq 1 30); do '
+          'if systemctl is-active --quiet $systemdUnit 2>/dev/null '
+          '&& ss -ltn 2>/dev/null | grep -q ":$port " '
+          '&& pgrep -f "\$pat" >/dev/null 2>&1; then '
+          'echo "systemd 已拉起新后端（第 \${i} 次检查）"; '
+          'exit 0; fi; '
+          'sleep 1; '
+          'done',
+      'echo "systemd 未在 30 秒内拉起新后端"',
+      'systemctl status $systemdUnit --no-pager -l 2>&1 | head -20',
+      'echo "--- 启动日志尾部 ($remoteServerLog) ---"',
+      'tail -20 $remoteServerLog 2>/dev/null || true',
+      'exit 1',
+    ].join('; ');
+
 /// 构造「停止旧后端进程」的远程脚本，并确认其真正退出。
 ///
 /// 必须放在上传之前：Linux 下覆盖正在执行的二进制会报 Text file busy，
@@ -80,13 +126,33 @@ String buildStartScript(String startCmd, int port) {
   ].join('; ');
 }
 
-Future<bool> _stopRemoteServer(
+Future<bool> _detectSystemd(
   TaskConfig cfg,
   String sshUser,
   void Function(String) addLog,
 ) {
-  return sshRunCmd(cfg.ftpHost, sshUser, buildStopScript(cfg.serverPort),
-      'SSH 停止旧后端进程', addLog);
+  return sshRunCmd(
+    cfg.ftpHost,
+    sshUser,
+    buildSystemdDetectScript(),
+    '探测远程 systemd 单元 $systemdUnit',
+    addLog,
+  );
+}
+
+Future<bool> _stopRemoteServer(
+  TaskConfig cfg,
+  String sshUser,
+  bool systemd,
+  void Function(String) addLog,
+) {
+  return sshRunCmd(
+    cfg.ftpHost,
+    sshUser,
+    systemd ? buildSystemdStopScript() : buildStopScript(cfg.serverPort),
+    systemd ? 'SSH 终止当前后端进程（systemd 自动拉起）' : 'SSH 停止旧后端进程',
+    addLog,
+  );
 }
 
 Future<bool> _backupRemoteBinary(
@@ -106,20 +172,25 @@ Future<bool> _backupRemoteBinary(
 Future<bool> _startRemoteServer(
   TaskConfig cfg,
   String sshUser,
+  bool systemd,
   void Function(String) addLog,
 ) {
   return sshRunCmd(
     cfg.ftpHost,
     sshUser,
-    buildStartScript(cfg.serverStartCmd, cfg.serverPort),
-    'SSH 启动新后端并健康检查',
+    systemd
+        ? buildSystemdStartScript(cfg.serverPort)
+        : buildStartScript(cfg.serverStartCmd, cfg.serverPort),
+    systemd ? 'SSH 等待 systemd 拉起新后端并健康检查' : 'SSH 启动新后端并健康检查',
     addLog,
   );
 }
 
 /// 功能 2：dart compile exe 并通过 FTP 上传到远程后端目录，再 SSH 重启服务。
 ///
-/// 流程：编译 → 停止旧进程 → 备份 → 上传 → 赋权 → 启动 → 健康检查。
+/// 流程：编译 → 探测 systemd → 停止旧进程 → 备份 → 上传 → 赋权 → 启动 → 健康检查。
+/// 优先复用远程已有的 systemd unit（$systemdUnit）：只清进程、不再 nohup，
+/// 由 Restart=always 自动拉起新二进制；没有该 unit 时才回退旧 nohup 流程。
 /// 只有配置了 [TaskConfig.serverStartCmd] 才会执行远程启停；未配置时退化为
 /// 仅上传文件（并在日志中提示服务不会被重启）。
 Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
@@ -142,16 +213,21 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
   final sshUser = cfg.sshUser.isNotEmpty ? cfg.sshUser : cfg.ftpUser;
   final startCmd = cfg.serverStartCmd.trim();
   final canRestart = startCmd.isNotEmpty;
+  final systemd = canRestart ? await _detectSystemd(cfg, sshUser, addLog) : false;
   if (!canRestart) {
     addLog(
       '未配置后端启动命令（serverStartCmd），将只上传文件、不重启服务。\n'
       '注意：远程进程会继续运行旧代码，新功能不会生效。\n',
     );
+  } else {
+    addLog(systemd
+        ? '检测到 systemd 单元 $systemdUnit：复用 systemd 自动拉起，不再启动 nohup 进程。\n'
+        : '未检测到 systemd 单元，使用传统 nohup 启停方式。\n');
   }
 
   // ── 1. 停止旧进程并备份（上传前，避免覆盖正在执行的文件）──────────────
   if (canRestart) {
-    if (!await _stopRemoteServer(cfg, sshUser, addLog)) {
+    if (!await _stopRemoteServer(cfg, sshUser, systemd, addLog)) {
       addLog(
         '后端部署中止：旧进程未能停止，未上传新文件（服务仍在运行旧版本）。\n'
         '请登录服务器手动排查残留进程后重试。\n',
@@ -242,7 +318,7 @@ Future<void> runBackend(TaskConfig cfg, void Function(String) addLog) async {
 
   // ── 3. 启动并健康检查 ──────────────────────────────────────────────────
   if (canRestart) {
-    if (!await _startRemoteServer(cfg, sshUser, addLog)) {
+    if (!await _startRemoteServer(cfg, sshUser, systemd, addLog)) {
       final binDir = parseBackendBinDir(startCmd) ?? '<后端目录>';
       addLog(
         '新后端启动失败！服务当前不可用，请立即处理：\n'

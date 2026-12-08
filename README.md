@@ -106,3 +106,7 @@ sudo journalctl -u dart-backend -f
 sudo systemctl stop dart-backend
 sudo systemctl start dart-backend
 ```
+
+「上传后端并赋权」会自动探测 `dart-backend.service`：存在时复用 systemd
+（只清掉当前进程，由 `Restart=always` 拉起新二进制，不再用 nohup 另起实例）；
+没有该 unit 的机器才回退到旧的 nohup 启停流程。

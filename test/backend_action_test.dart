@@ -101,4 +101,35 @@ void main() {
       expect(script.contains('exit 1'), isTrue);
     });
   });
+
+  group('systemd 模式脚本（生产已有 dart-backend.service 时优先使用）', () {
+    test('探测脚本语法正确且按 LoadState 判断 unit 是否存在', () {
+      final script = buildSystemdDetectScript();
+      expect(shellSyntaxOk(script), isTrue);
+      expect(script.contains('systemctl show -p LoadState --value dart-backend.service'),
+          isTrue);
+      expect(script.contains('grep -q "^loaded\$"'), isTrue);
+    });
+
+    test('停止脚本只清进程，不要求端口持续释放（systemd 会自动重启）', () {
+      final script = buildSystemdStopScript();
+      expect(shellSyntaxOk(script), isTrue);
+      expect(script.contains('grep -q ":18080 "'), isFalse);
+      expect(script.contains('端口 18080 仍被占用'), isFalse);
+      expect(script.trimRight().endsWith('exit 0'), isTrue);
+    });
+
+    test('启动脚本不再 nohup，等待 systemd + 端口 + 绝对路径进程三重判据', () {
+      final script = buildSystemdStartScript(18080);
+      expect(shellSyntaxOk(script), isTrue);
+      expect(script.contains('setsid nohup'), isFalse);
+      expect(script.contains('base64 -d'), isFalse);
+      expect(script.contains('systemctl is-active --quiet dart-backend.service'),
+          isTrue);
+      expect(script.contains('pgrep -f "\$pat"'), isTrue);
+      expect(script.contains("pat='^/[^ ]*/server\$'"), isTrue);
+      expect(script.contains(':18080 '), isTrue);
+      expect(script.trimRight().endsWith('exit 1'), isTrue);
+    });
+  });
 }
